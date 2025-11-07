@@ -34,9 +34,16 @@ def download_audio(url: str, out_dir: str) -> Optional[str]:
     try:
         out_path = os.path.join(out_dir, "audio.m4a")
         cmd = ["yt-dlp", "-x", "--audio-format", "m4a", "-o", out_path, url]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return out_path if os.path.exists(out_path) else None
-    except Exception:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if os.path.exists(out_path):
+            return out_path
+        print("⚠️ [audio] yt-dlp finished but file missing:", out_path)
+        return None
+    except subprocess.CalledProcessError as exc:
+        print("❌ [audio] yt-dlp failed:", exc.stderr.decode(errors="ignore"))
+        return None
+    except Exception as exc:
+        print("❌ [audio] unexpected error:", exc)
         return None
 
 # ---- Util: Whisper 轉文字 ----
@@ -44,8 +51,14 @@ def transcribe_with_whisper(audio_path: str) -> str:
     try:
         with open(audio_path, "rb") as f:
             resp = openai.audio.transcriptions.create(model="whisper-1", file=f)
-        return (resp.text or "").strip()
-    except Exception:
+        text = (resp.text or "").strip()
+        if not text:
+            print("⚠️ [whisper] no text returned")
+        else:
+            print("🗣️ [whisper]", text[:200])
+        return text
+    except Exception as exc:
+        print("❌ [whisper] failed:", exc)
         return ""
 
 # ---- Util: 下載影片檔（必要時）----
@@ -53,9 +66,16 @@ def download_video(url: str, out_dir: str) -> Optional[str]:
     try:
         out_path = os.path.join(out_dir, "video.mp4")
         cmd = ["yt-dlp", "-f", "mp4", "-o", out_path, url]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return out_path if os.path.exists(out_path) else None
-    except Exception:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if os.path.exists(out_path):
+            return out_path
+        print("⚠️ [video] yt-dlp finished but file missing:", out_path)
+        return None
+    except subprocess.CalledProcessError as exc:
+        print("❌ [video] yt-dlp failed:", exc.stderr.decode(errors="ignore"))
+        return None
+    except Exception as exc:
+        print("❌ [video] unexpected error:", exc)
         return None
 
 # ---- Util: 抽幀 + OCR ----
@@ -63,22 +83,20 @@ def ocr_from_video(video_path: str, fps: int = 2) -> str:
     frames_dir = os.path.join(os.path.dirname(video_path), "frames")
     os.makedirs(frames_dir, exist_ok=True)
     try:
-        # 只抽底部 25%（字幕常在下方）：如遇 GPU/解碼問題可先用純 fps 抽幀
         vf = f"fps={fps},crop=iw:ih*0.25:0:ih*0.75"
         subprocess.run(
             ["ffmpeg", "-i", video_path, "-vf", vf, "-q:v", "2", f"{frames_dir}/frame_%05d.jpg",
              "-hide_banner", "-loglevel", "error"],
             check=True
         )
-    except Exception:
-        # fallback：不裁切
+    except Exception as exc:
+        print("⚠️ [ocr] crop extract failed, fallback:", exc)
         subprocess.run(
             ["ffmpeg", "-i", video_path, "-vf", f"fps={fps}", "-q:v", "2", f"{frames_dir}/frame_%05d.jpg",
              "-hide_banner", "-loglevel", "error"],
             check=False
         )
 
-    # 取 OCR
     text_chunks = []
     try:
         from paddleocr import PaddleOCR
@@ -91,18 +109,23 @@ def ocr_from_video(video_path: str, fps: int = 2) -> str:
                 conf = float(line[1][1])
                 if conf >= 0.6:
                     text_chunks.append(txt)
-    except Exception:
-        # 若 PaddleOCR 裝不起來可改用 easyocr
+    except Exception as exc:
+        print("⚠️ [ocr] paddleocr failed, try easyocr:", exc)
         try:
             import easyocr, glob, os as _os
             reader = easyocr.Reader(['ch_sim','en'])
             for img in sorted(glob.glob(_os.path.join(frames_dir, "frame_*.jpg"))):
                 result = reader.readtext(img, detail=0, paragraph=True)
                 text_chunks.extend(result)
-        except Exception:
-            pass
+        except Exception as inner_exc:
+            print("❌ [ocr] easyocr failed:", inner_exc)
 
-    return "\n".join(text_chunks).strip()
+    text = "\n".join(text_chunks).strip()
+    if text:
+        print("📺 [ocr]", text[:200])
+    else:
+        print("⚠️ [ocr] no text extracted")
+    return text
 
 # ---- Util: 用 GPT 做分類 + 抽日期（輸出 ClipSummary 形狀） ----
 def analyze_text_with_gpt(full_text: str, url: str, note: Optional[str]) -> dict:
@@ -164,14 +187,19 @@ def ingest(url: str = Form(...), note: Optional[str] = Form(None)):
             audio_path = download_audio(url, work)
             if audio_path:
                 audio_text = transcribe_with_whisper(audio_path)
+            else:
+                print("⚠️ [stt] audio download skipped")
 
         # 影格 OCR（若能抓到影片檔）
         if ENABLE_OCR:
             video_path = download_video(url, work)
             if video_path:
                 ocr_text = ocr_from_video(video_path, fps=FPS)
+            else:
+                print("⚠️ [ocr] video download skipped")
 
         full_text = "\n".join(t for t in [desc_text, audio_text, ocr_text] if t).strip()
+        print("📝 [full_text]", (full_text[:300] + "...") if len(full_text) > 300 else full_text)
         result = analyze_text_with_gpt(full_text or desc_text or "", url, note)
         print("👉 ingest response:", json.dumps(result, ensure_ascii=False))
 
